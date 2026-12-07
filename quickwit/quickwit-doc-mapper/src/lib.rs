@@ -32,7 +32,8 @@ pub mod tag_pruning;
 pub use doc_mapper::{
     Automaton, AutomatonWarmup, BinaryFormat, DocMapper, DocMapperBuilder, FastFieldWarmupInfo,
     FieldMappingEntry, FieldMappingType, JsonObject, NamedField, QuickwitBytesOptions,
-    QuickwitJsonOptions, TermRange, TokenizerConfig, TokenizerEntry, WarmupInfo, analyze_text,
+    QuickwitJsonOptions, TermRange, TokenizerConfig, TokenizerEntry, TrigramIndexOptions,
+    WarmupInfo, analyze_text,
 };
 use doc_mapper::{
     FastFieldOptions, FieldMappingEntryForSerialization, IndexRecordOptionSchema,
@@ -87,6 +88,7 @@ pub enum Cardinality {
     TokenizerConfig,
     TokenizerEntry,
     TokenizerType,
+    TrigramIndexOptions,
 )))]
 /// Schema used for the OpenAPI generation which are apart of this crate.
 pub struct DocMapperApiSchemas;

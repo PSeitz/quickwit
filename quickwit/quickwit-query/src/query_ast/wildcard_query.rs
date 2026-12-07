@@ -192,6 +192,7 @@ impl BuildTantivyAst for WildcardQuery {
             }
             Err(e) => return Err(e),
         };
+        let required_substrings = tantivy::query::extract_required_substrings(&regex);
         let regex =
             tantivy_fst::Regex::new(&regex).context("failed to parse regex built from wildcard")?;
         let regex_automaton_with_path = JsonPathPrefix {
@@ -201,6 +202,7 @@ impl BuildTantivyAst for WildcardQuery {
         let regex_query_with_path = AutomatonQuery {
             field,
             automaton: Arc::new(regex_automaton_with_path),
+            required_substrings,
         };
         Ok(regex_query_with_path.into())
     }

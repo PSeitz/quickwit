@@ -23,8 +23,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use tantivy::schema::{
-    IndexRecordOption, JsonObjectOptions, OwnedValue as TantivyValue, TextFieldIndexing,
-    TextOptions, Type,
+    IndexRecordOption, JsonObjectOptions, OwnedValue as TantivyValue, SSTableTrigramIndexOptions,
+    TextFieldIndexing, TextOptions, Type,
 };
 
 use super::FieldMappingType;
@@ -306,11 +306,104 @@ impl QuickwitTextNormalizer {
     }
 }
 
+/// Controls whether an SSTable trigram block index is built for a text or JSON field.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(try_from = "TrigramIndexOptionsWire", into = "TrigramIndexOptionsWire")]
+pub enum TrigramIndexOptions {
+    /// Do not build a trigram block index.
+    #[default]
+    Disabled,
+    /// Build a trigram block index with the given size and occurrence limits.
+    Enabled {
+        /// Target byte limit for stored trigram chunks as a percentage of the term dictionary size
+        /// (`0..=100`).
+        max_size_percent: u8,
+        /// Maximum percentage of term dictionary blocks a stored trigram may appear in
+        /// (`0..=100`).
+        max_occurrence_percent: u8,
+    },
+}
+
+impl TrigramIndexOptions {
+    fn is_disabled(&self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum TrigramIndexOptionsWire {
+    Bool(bool),
+    Config {
+        #[serde(default = "default_trigram_max_size_percent")]
+        max_size_percent: u8,
+        #[serde(default = "default_trigram_max_occurrence_percent")]
+        max_occurrence_percent: u8,
+    },
+}
+
+fn default_trigram_max_size_percent() -> u8 {
+    SSTableTrigramIndexOptions::default().max_size_percent
+}
+
+fn default_trigram_max_occurrence_percent() -> u8 {
+    SSTableTrigramIndexOptions::default().max_occurrence_percent
+}
+
+impl TryFrom<TrigramIndexOptionsWire> for TrigramIndexOptions {
+    type Error = anyhow::Error;
+
+    fn try_from(wire: TrigramIndexOptionsWire) -> anyhow::Result<Self> {
+        match wire {
+            TrigramIndexOptionsWire::Bool(false) => Ok(Self::Disabled),
+            TrigramIndexOptionsWire::Bool(true) => {
+                let d = SSTableTrigramIndexOptions::default();
+                Ok(Self::Enabled {
+                    max_size_percent: d.max_size_percent,
+                    max_occurrence_percent: d.max_occurrence_percent,
+                })
+            }
+            TrigramIndexOptionsWire::Config {
+                max_size_percent,
+                max_occurrence_percent,
+            } => {
+                if max_size_percent > 100 || max_occurrence_percent > 100 {
+                    bail!(
+                        "`trigram_index` percentages must be in 0..=100, got \
+                         max_size_percent={max_size_percent}, \
+                         max_occurrence_percent={max_occurrence_percent}"
+                    );
+                }
+                Ok(Self::Enabled {
+                    max_size_percent,
+                    max_occurrence_percent,
+                })
+            }
+        }
+    }
+}
+
+impl From<TrigramIndexOptions> for TrigramIndexOptionsWire {
+    fn from(options: TrigramIndexOptions) -> Self {
+        match options {
+            TrigramIndexOptions::Disabled => Self::Bool(false),
+            TrigramIndexOptions::Enabled {
+                max_size_percent,
+                max_occurrence_percent,
+            } => Self::Config {
+                max_size_percent,
+                max_occurrence_percent,
+            },
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct TextIndexingOptions {
     pub tokenizer: QuickwitTextTokenizer,
     pub record: IndexRecordOption,
     pub fieldnorms: bool,
+    pub trigram_index: TrigramIndexOptions,
 }
 
 impl TextIndexingOptions {
@@ -319,12 +412,14 @@ impl TextIndexingOptions {
         tokenizer: Option<QuickwitTextTokenizer>,
         record: Option<IndexRecordOption>,
         fieldnorms: bool,
+        trigram_index: TrigramIndexOptions,
     ) -> anyhow::Result<Option<Self>> {
         if indexed {
             Ok(Some(TextIndexingOptions {
                 tokenizer: tokenizer.unwrap_or_default(),
                 record: record.unwrap_or(IndexRecordOption::Basic),
                 fieldnorms,
+                trigram_index,
             }))
         } else {
             if tokenizer.is_some() || record.is_some() || fieldnorms {
@@ -332,6 +427,9 @@ impl TextIndexingOptions {
                     "`record`, `tokenizer`, and `fieldnorms` parameters are allowed only if \
                      indexed is true"
                 )
+            }
+            if !trigram_index.is_disabled() {
+                bail!("`trigram_index` parameter is allowed only if indexed is true")
             }
             Ok(None)
         }
@@ -341,16 +439,21 @@ impl TextIndexingOptions {
         indexed: bool,
         tokenizer: Option<QuickwitTextTokenizer>,
         record: Option<IndexRecordOption>,
+        trigram_index: TrigramIndexOptions,
     ) -> anyhow::Result<Option<Self>> {
         if indexed {
             Ok(Some(TextIndexingOptions {
                 tokenizer: tokenizer.unwrap_or_else(QuickwitTextTokenizer::raw),
                 record: record.unwrap_or(IndexRecordOption::Basic),
                 fieldnorms: false,
+                trigram_index,
             }))
         } else {
             if tokenizer.is_some() || record.is_some() {
                 bail!("`record` and `tokenizer` parameters are allowed only if indexed is true")
+            }
+            if !trigram_index.is_disabled() {
+                bail!("`trigram_index` parameter is allowed only if indexed is true")
             }
             Ok(None)
         }
@@ -359,8 +462,10 @@ impl TextIndexingOptions {
     fn from_parts_concatenate(
         tokenizer: Option<QuickwitTextTokenizer>,
         record: Option<IndexRecordOption>,
+        trigram_index: TrigramIndexOptions,
     ) -> anyhow::Result<Self> {
-        let text_index_options_opt = Self::from_parts_text(true, tokenizer, record, false)?;
+        let text_index_options_opt =
+            Self::from_parts_text(true, tokenizer, record, false, trigram_index)?;
         let text_index_options = text_index_options_opt.expect("concatenate field must be indexed");
         Ok(text_index_options)
     }
@@ -372,6 +477,7 @@ impl TextIndexingOptions {
         Option<QuickwitTextTokenizer>,
         Option<IndexRecordOption>,
         bool, // fieldnorms
+        TrigramIndexOptions,
     ) {
         match this {
             Some(this) => (
@@ -379,8 +485,9 @@ impl TextIndexingOptions {
                 Some(this.tokenizer),
                 Some(this.record),
                 this.fieldnorms,
+                this.trigram_index,
             ),
-            None => (false, None, None, false),
+            None => (false, None, None, false, TrigramIndexOptions::Disabled),
         }
     }
 
@@ -390,17 +497,23 @@ impl TextIndexingOptions {
         bool, // indexed
         Option<QuickwitTextTokenizer>,
         Option<IndexRecordOption>,
+        TrigramIndexOptions,
     ) {
-        let (indexed, tokenizer, record, _fieldorm) = TextIndexingOptions::to_parts_text(this);
-        (indexed, tokenizer, record)
+        let (indexed, tokenizer, record, _fieldorm, trigram_index) =
+            TextIndexingOptions::to_parts_text(this);
+        (indexed, tokenizer, record, trigram_index)
     }
 
     fn to_parts_concatenate(
         this: Self,
-    ) -> (Option<QuickwitTextTokenizer>, Option<IndexRecordOption>) {
-        let (_indexed, tokenizer, record, _fieldorm) =
+    ) -> (
+        Option<QuickwitTextTokenizer>,
+        Option<IndexRecordOption>,
+        TrigramIndexOptions,
+    ) {
+        let (_indexed, tokenizer, record, _fieldorm, trigram_index) =
             TextIndexingOptions::to_parts_text(Some(this));
-        (tokenizer, record)
+        (tokenizer, record, trigram_index)
     }
 
     fn default_json() -> Self {
@@ -408,7 +521,27 @@ impl TextIndexingOptions {
             tokenizer: QuickwitTextTokenizer::raw(),
             record: IndexRecordOption::Basic,
             fieldnorms: false,
+            trigram_index: TrigramIndexOptions::Disabled,
         }
+    }
+
+    fn into_tantivy(self) -> TextFieldIndexing {
+        let mut text_field_indexing = TextFieldIndexing::default()
+            .set_index_option(self.record)
+            .set_fieldnorms(self.fieldnorms)
+            .set_tokenizer(self.tokenizer.name());
+        if let TrigramIndexOptions::Enabled {
+            max_size_percent,
+            max_occurrence_percent,
+        } = self.trigram_index
+        {
+            text_field_indexing =
+                text_field_indexing.set_sstable_trigram_index(SSTableTrigramIndexOptions {
+                    max_size_percent,
+                    max_occurrence_percent,
+                });
+        }
+        text_field_indexing
     }
 }
 
@@ -418,6 +551,7 @@ impl Default for TextIndexingOptions {
             tokenizer: QuickwitTextTokenizer::default(),
             record: IndexRecordOption::Basic,
             fieldnorms: false,
+            trigram_index: TrigramIndexOptions::Disabled,
         }
     }
 }
@@ -445,6 +579,8 @@ pub struct QuickwitTextOptions {
             pub record: Option<IndexRecordOption>,
             #[serde(default)]
             pub fieldnorms: bool,
+            #[serde(default, skip_serializing_if = "TrigramIndexOptions::is_disabled")]
+            pub trigram_index: TrigramIndexOptions,
         ),
     )]
     pub indexing_options: Option<TextIndexingOptions>,
@@ -534,12 +670,7 @@ impl From<QuickwitTextOptions> for TextOptions {
             FastFieldOptions::Disabled => {}
         }
         if let Some(indexing_options) = quickwit_text_options.indexing_options {
-            let text_field_indexing = TextFieldIndexing::default()
-                .set_index_option(indexing_options.record)
-                .set_fieldnorms(indexing_options.fieldnorms)
-                .set_tokenizer(indexing_options.tokenizer.name());
-
-            text_options = text_options.set_indexing_options(text_field_indexing);
+            text_options = text_options.set_indexing_options(indexing_options.into_tantivy());
         }
         text_options
     }
@@ -593,6 +724,9 @@ pub struct QuickwitJsonOptions {
             #[serde(default)]
             #[serde(skip_serializing_if = "Option::is_none")]
             pub record: Option<IndexRecordOption>,
+            /// Optional SSTable trigram block index for accelerating regex and wildcard queries.
+            #[serde(default, skip_serializing_if = "TrigramIndexOptions::is_disabled")]
+            pub trigram_index: TrigramIndexOptions,
         ),
     )]
     /// Options for indexing text in a Json field.
@@ -637,10 +771,7 @@ impl From<QuickwitJsonOptions> for JsonObjectOptions {
             json_options = json_options.set_stored();
         }
         if let Some(indexing_options) = quickwit_json_options.indexing_options {
-            let text_field_indexing = TextFieldIndexing::default()
-                .set_tokenizer(indexing_options.tokenizer.name())
-                .set_index_option(indexing_options.record);
-            json_options = json_options.set_indexing_options(text_field_indexing);
+            json_options = json_options.set_indexing_options(indexing_options.into_tantivy());
         }
         if quickwit_json_options.expand_dots {
             json_options = json_options.set_expand_dots_enabled();
@@ -657,7 +788,7 @@ impl From<QuickwitJsonOptions> for JsonObjectOptions {
 
 /// Options associated to a concatenate field.
 #[quickwit_macros::serde_multikey]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QuickwitConcatenateOptions {
     /// Optional description of JSON object.
@@ -684,36 +815,20 @@ pub struct QuickwitConcatenateOptions {
             #[serde(default)]
             #[serde(skip_serializing_if = "Option::is_none")]
             pub record: Option<IndexRecordOption>,
+            /// Optional SSTable trigram block index for accelerating regex and wildcard queries.
+            #[serde(default, skip_serializing_if = "TrigramIndexOptions::is_disabled")]
+            pub trigram_index: TrigramIndexOptions,
         ),
     )]
     /// Options for indexing text in a concatenate field.
     pub indexing_options: TextIndexingOptions,
 }
 
-impl Default for QuickwitConcatenateOptions {
-    fn default() -> Self {
-        QuickwitConcatenateOptions {
-            description: None,
-            concatenate_fields: Vec::new(),
-            include_dynamic_fields: false,
-            indexing_options: TextIndexingOptions {
-                tokenizer: QuickwitTextTokenizer::default(),
-                record: IndexRecordOption::Basic,
-                fieldnorms: false,
-            },
-        }
-    }
-}
-
 impl From<QuickwitConcatenateOptions> for JsonObjectOptions {
     fn from(quickwit_text_options: QuickwitConcatenateOptions) -> Self {
         let mut text_options = JsonObjectOptions::default();
-        let text_field_indexing = TextFieldIndexing::default()
-            .set_index_option(quickwit_text_options.indexing_options.record)
-            .set_fieldnorms(quickwit_text_options.indexing_options.fieldnorms)
-            .set_tokenizer(quickwit_text_options.indexing_options.tokenizer.name());
-
-        text_options = text_options.set_indexing_options(text_field_indexing);
+        text_options = text_options
+            .set_indexing_options(quickwit_text_options.indexing_options.into_tantivy());
         text_options
     }
 }
@@ -1997,5 +2112,70 @@ mod tests {
                 "expand_dots": true,
             })
         );
+    }
+
+    #[test]
+    fn test_trigram_index_option_serde() {
+        let default = Some(SSTableTrigramIndexOptions::default());
+        for (json, expected) in [
+            (
+                r#"{"name": "body", "type": "text", "trigram_index": true}"#,
+                default,
+            ),
+            (
+                r#"{"name": "body", "type": "text", "trigram_index": false}"#,
+                None,
+            ),
+            (
+                r#"{"name": "body", "type": "text", "trigram_index": {"max_size_percent": 3, "max_occurrence_percent": 40}}"#,
+                Some(SSTableTrigramIndexOptions {
+                    max_size_percent: 3,
+                    max_occurrence_percent: 40,
+                }),
+            ),
+            (
+                r#"{"name": "attrs", "type": "json", "trigram_index": true}"#,
+                default,
+            ),
+            (
+                r#"{"name": "all", "type": "concatenate", "concatenate_fields": ["body"], "trigram_index": {"max_size_percent": 4}}"#,
+                Some(SSTableTrigramIndexOptions {
+                    max_size_percent: 4,
+                    max_occurrence_percent: 50,
+                }),
+            ),
+        ] {
+            let entry: FieldMappingEntry = serde_json::from_str(json).unwrap();
+            let roundtripped: FieldMappingEntry =
+                serde_json::from_value(serde_json::to_value(&entry).unwrap()).unwrap();
+            assert_eq!(roundtripped, entry);
+
+            let actual = match entry.mapping_type {
+                FieldMappingType::Text(o, _) => TextOptions::from(o)
+                    .get_indexing_options()
+                    .and_then(|i| i.sstable_trigram_index()),
+                FieldMappingType::Json(o, _) => JsonObjectOptions::from(o)
+                    .get_text_indexing_options()
+                    .and_then(|i| i.sstable_trigram_index()),
+                FieldMappingType::Concatenate(o) => JsonObjectOptions::from(o)
+                    .get_text_indexing_options()
+                    .and_then(|i| i.sstable_trigram_index()),
+                other => panic!("unexpected mapping type: {other:?}"),
+            };
+            assert_eq!(actual, expected, "{json}");
+        }
+
+        for json in [
+            r#"{"name": "body", "type": "text", "indexed": false, "trigram_index": true}"#,
+            r#"{"name": "attrs", "type": "json", "indexed": false, "trigram_index": true}"#,
+            r#"{"name": "body", "type": "text", "trigram_index": {"max_size_percent": 101}}"#,
+            r#"{"name": "body", "type": "text", "trigram_index": {"max_occurrence_percent": 101}}"#,
+            r#"{"name": "body", "type": "text", "trigram_index": {"unknown": 1}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<FieldMappingEntry>(json).is_err(),
+                "{json}"
+            );
+        }
     }
 }

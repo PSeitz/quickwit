@@ -589,19 +589,24 @@ async fn warm_up_automatons(
                 let inv_idx = inv_idx.clone();
                 let automaton = automaton.clone();
                 warm_up_futures.push(async move {
-                    let automaton = crate::search_thread_pool()
+                    let (automaton, required_substrings) = crate::search_thread_pool()
                         .run_cpu_intensive_with_priority(priority, move || {
                             let Automaton::Regex(path, regex) = automaton;
+                            let required_substrings =
+                                tantivy::query::extract_required_substrings(&regex);
                             let automaton =
                                 get_or_compile_cached_fst_regex(&regex).ok_or_else(|| {
                                     SearchError::InvalidArgument(format!(
                                         "failed to parse regex `{regex}` during warmup"
                                     ))
                                 })?;
-                            Ok::<_, SearchError>(quickwit_query::query_ast::JsonPathPrefix {
-                                automaton,
-                                prefix: path.unwrap_or_default(),
-                            })
+                            Ok::<_, SearchError>((
+                                quickwit_query::query_ast::JsonPathPrefix {
+                                    automaton,
+                                    prefix: path.unwrap_or_default(),
+                                },
+                                required_substrings,
+                            ))
                         })
                         .await
                         .map_err(|_| {
@@ -611,7 +616,11 @@ async fn warm_up_automatons(
                         // The callback API preserves request priority, unlike Tantivy's concrete
                         // executor.
                         inv_idx
-                            .warm_postings_automaton(automaton.clone(), cpu_intensive_executor)
+                            .warm_postings_automaton_with_substrings(
+                                automaton.clone(),
+                                &required_substrings,
+                                cpu_intensive_executor,
+                            )
                             .await
                             .map_err(|error| {
                                 SearchError::from(error).with_context("failed to load automaton")
@@ -641,8 +650,9 @@ async fn warm_up_automatons(
                         }))
                     };
                     let bitset = inv_idx
-                        .create_bitset_for_automaton(
+                        .create_bitset_for_automaton_with_substrings(
                             automaton,
+                            &required_substrings,
                             segment_reader.max_doc(),
                             timed_executor,
                         )
@@ -3446,6 +3456,155 @@ mod tests {
         .unwrap();
         assert_eq!(hits.len(), 1);
         assert!(byte_cache.get_num_bytes() > initial_cached_bytes);
+    }
+
+    #[tokio::test]
+    async fn test_trigram_index_hotcache_open_and_bitset_warmup_prunes_term_reads() {
+        use quickwit_common::uri::Uri;
+        use quickwit_directories::write_hotcache;
+        use quickwit_storage::LocalFileStorage;
+        use tantivy::DocSet;
+        use tantivy::directory::MmapDirectory;
+
+        let build_searcher = |trigram_enabled: bool| {
+            let doc_mapper: quickwit_doc_mapper::DocMapper =
+                serde_json::from_value(serde_json::json!({
+                    "field_mappings": [
+                        { "name": "body", "type": "text", "trigram_index": trigram_enabled }
+                    ]
+                }))
+                .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let schema = doc_mapper.schema();
+            let body = schema.get_field("body").unwrap();
+            let index = Index::create_in_dir(dir.path(), schema).unwrap();
+            let mut writer = index.writer(15_000_000).unwrap();
+            // Spread unique alphabetic tokens across many SSTable blocks while giving `datadog`
+            // higher doc frequency so it is selected within the default 2% trigram budget.
+            for doc_idx in 0..40usize {
+                let mut text: String = (0..600)
+                    .map(|tok| {
+                        let mut x = ((doc_idx * 600 + tok) as u32).wrapping_mul(2_654_435_761);
+                        let mut w = [' '; 7];
+                        for c in &mut w[1..] {
+                            *c = (b'a' + ((x >> 16) % 26) as u8) as char;
+                            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        }
+                        w.into_iter().collect::<String>()
+                    })
+                    .collect();
+                if doc_idx < 30 {
+                    text.push_str(" prefixdatadogsuffix");
+                }
+                let mut doc = TantivyDocument::default();
+                doc.add_text(body, text);
+                writer.add_document(doc).unwrap();
+            }
+            writer.commit().unwrap();
+
+            let mut hotcache = Vec::new();
+            write_hotcache(MmapDirectory::open(dir.path()).unwrap(), &mut hotcache).unwrap();
+            let uri = Uri::from_str(&format!("file://{}", dir.path().display())).unwrap();
+            let storage = Arc::new(LocalFileStorage::from_uri(&uri).unwrap());
+            let (counted_storage, counters) = CountingStorage::instrument_storage(storage);
+            let caching_dir = CachingDirectory::new(
+                Arc::new(StorageDirectory::new(counted_storage)),
+                ByteRangeCache::with_infinite_capacity(),
+            );
+            let hot_dir = HotDirectory::open(caching_dir, OwnedBytes::new(hotcache)).unwrap();
+            let searcher = Index::open(hot_dir)
+                .unwrap()
+                .reader_builder()
+                .reload_policy(ReloadPolicy::Manual)
+                .try_into()
+                .unwrap()
+                .searcher();
+            let _ = searcher.segment_reader(0).inverted_index(body).unwrap();
+            assert_eq!(counters.snapshot().0, 0);
+            (dir, doc_mapper, searcher, body, counters)
+        };
+
+        let (_base_dir, _, base_searcher, base_body, base_counters) = build_searcher(false);
+        let (_tri_dir, tri_mapper, tri_searcher, tri_body, tri_counters) = build_searcher(true);
+
+        let predicate_cache = SearcherContext::for_test().predicate_cache.clone();
+        let make_warmup = |field| WarmupInfo {
+            automatons_grouped_by_field: HashMap::from([(
+                field,
+                HashMap::from([(
+                    Automaton::Regex(None, "(?i).*datadog.*".to_string()),
+                    quickwit_doc_mapper::AutomatonWarmup::cache_hits(HashSet::from([
+                        "k".to_string()
+                    ])),
+                )]),
+            )]),
+            ..Default::default()
+        };
+        let collect = |mut hs: HitSet| {
+            std::iter::from_fn(move || {
+                (hs.doc() != tantivy::TERMINATED).then(|| {
+                    let doc = hs.doc();
+                    hs.advance();
+                    doc
+                })
+            })
+            .collect::<Vec<_>>()
+        };
+
+        let base_hits = warm_up_automatons(
+            &base_searcher,
+            &make_warmup(base_body),
+            predicate_cache.clone(),
+            "base",
+            Priority::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let tri_hits = warm_up_automatons(
+            &tri_searcher,
+            &make_warmup(tri_body),
+            predicate_cache.clone(),
+            "tri",
+            Priority::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let expected_docs: Vec<u32> = (0..30).collect();
+        assert_eq!(collect(base_hits["k"].1.clone()), expected_docs);
+        assert_eq!(collect(tri_hits["k"].1.clone()), expected_docs);
+
+        let base_bytes = base_counters.snapshot().0;
+        let tri_bytes = tri_counters.snapshot().0;
+        assert!(
+            tri_bytes * 4 < base_bytes,
+            "expected trigram pruning to download <25% of baseline bytes (trigram={tri_bytes}, \
+             baseline={base_bytes})"
+        );
+
+        let regex_ast: QueryAst = RegexQuery {
+            field: "body".to_string(),
+            regex: ".*datadog.*".to_string(),
+        }
+        .into();
+        let (query, warmup_info) = tri_mapper
+            .query(tri_searcher.schema().clone(), regex_ast, false)
+            .unwrap();
+        warm_up_automatons(
+            &tri_searcher,
+            &warmup_info,
+            predicate_cache,
+            "tri-sync",
+            Priority::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let docs = tri_searcher
+            .search(&query, &tantivy::collector::DocSetCollector)
+            .unwrap();
+        assert_eq!(docs.len(), 30);
     }
 
     fn nz(n: usize) -> std::num::NonZeroUsize {
