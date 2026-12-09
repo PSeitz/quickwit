@@ -20,7 +20,9 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-use quickwit_config::StorageCacheConfig;
+use std::path::Path;
+
+use quickwit_config::CacheConfig;
 pub use storage::wrap_storage_with_storage_cache;
 
 use crate::{FeuerIoQueues, StorageResolver};
@@ -28,7 +30,7 @@ use crate::{FeuerIoQueues, StorageResolver};
 /// Optionally export native traces from an opened cache to `QW_FEUER_ACCESS_TRACE_URI`.
 pub async fn attach_storage_cache_access_trace(
     cache: feuer::Cache,
-    config: &StorageCacheConfig,
+    config: &CacheConfig,
     resolver: &StorageResolver,
 ) -> anyhow::Result<feuer::Cache> {
     let destination = match std::env::var("QW_FEUER_ACCESS_TRACE_URI") {
@@ -36,8 +38,9 @@ pub async fn attach_storage_cache_access_trace(
         Err(std::env::VarError::NotPresent) => return Ok(cache),
         Err(error) => return Err(error.into()),
     };
-    let mut trace_config = config.clone();
-    trace_config.disk_capacity = bytesize::ByteSize::b(cache.config().disk_capacity());
+    let trace_config = config
+        .clone()
+        .with_disk_capacity(bytesize::ByteSize::b(cache.config().disk_capacity()));
     let (storage, run) = access_trace::open_run(&destination, resolver, &trace_config).await?;
     Ok(access_trace::attach(cache, storage, run))
 }
@@ -47,7 +50,8 @@ pub async fn attach_storage_cache_access_trace(
 /// Disk initialization blocks and requires an entered Tokio runtime.
 /// Model each source request's fixed retrieval cost as 256,000 equivalent bytes.
 pub fn open_storage_cache(
-    config: &StorageCacheConfig,
+    config: &CacheConfig,
+    directory: Option<&Path>,
     queues: &FeuerIoQueues,
 ) -> anyhow::Result<feuer::Cache> {
     let scorer = std::sync::Arc::new(feuer::FetchCostScorer {
@@ -55,25 +59,26 @@ pub fn open_storage_cache(
         ..Default::default()
     });
     // Averages ~1MB per entry on a live system benchmark
-    queues.open(config, "storage_cache", "storage", scorer, 1, 1024 * 1024)
+    queues.open(
+        config,
+        directory,
+        "storage_cache",
+        "storage",
+        scorer,
+        1,
+        1024 * 1024,
+    )
 }
 
 #[cfg(test)]
 #[test]
 fn test_memory_only_storage_cache_needs_no_directory_or_runtime() {
-    let config = StorageCacheConfig {
-        directory: None,
-        disk_capacity: bytesize::ByteSize::b(0),
-        memory_capacity: bytesize::ByteSize::mb(1),
-    };
-    open_storage_cache(&config, &FeuerIoQueues::default()).unwrap();
+    let config = CacheConfig::default_with_memory_capacity(bytesize::ByteSize::mb(1));
+    open_storage_cache(&config, None, &FeuerIoQueues::default()).unwrap();
 }
 
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) fn config_for_test(path: impl AsRef<std::path::Path>) -> StorageCacheConfig {
-    StorageCacheConfig {
-        directory: Some(path.as_ref().to_path_buf()),
-        disk_capacity: bytesize::ByteSize::mib(512),
-        memory_capacity: bytesize::ByteSize::mib(8),
-    }
+pub(crate) fn config_for_test() -> CacheConfig {
+    CacheConfig::default_with_memory_capacity(bytesize::ByteSize::mib(8))
+        .with_disk_capacity(bytesize::ByteSize::mib(512))
 }

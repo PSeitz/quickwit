@@ -21,7 +21,7 @@ Eviction is managed by the cache implementation. Virtual-cache simulations and t
 
 The legacy `fast_field_cache` and `split_footer_cache` settings, including their `_capacity` aliases, still accept memory capacities. When `storage_cache` is omitted or `null`, these budgets are added together into one memory-only storage cache. Omitted budgets contribute their defaults: `1G` for fast fields and `500M` for footers. The capacities now form a shared budget rather than separate reservations for each kind of data.
 
-Prefer replacing both legacy budgets with an explicit `storage_cache`. Set both `memory_capacity` and `disk_capacity`. Explicit settings override the legacy budgets, but legacy settings are still validated. To disable the storage cache, set both capacities to zero. Setting only one legacy budget to zero leaves the other budget active.
+Prefer replacing both legacy budgets with an explicit `storage_cache`. `disk_capacity` defaults to `0` (memory-only). Explicit settings override the legacy budgets, but legacy settings are still validated. To disable the storage cache, set `memory_capacity` to `0` (with `disk_capacity` omitted or `0`). Setting only one legacy budget to zero leaves the other budget active.
 
 For example, migrate this configuration:
 
@@ -47,7 +47,6 @@ To this memory-only configuration, preserving the total configured memory budget
 searcher:
   storage_cache:
     memory_capacity: 1500M
-    disk_capacity: 0
   partial_request_cache:
     memory_capacity: 64M
   predicate_cache:

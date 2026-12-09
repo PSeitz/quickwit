@@ -21,19 +21,23 @@ use crate::{RamStorageBuilder, wrap_storage_with_storage_cache};
 #[tokio::test]
 async fn test_disk_enabled_cache_configuration_and_reads() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let mut config = config_for_test(temp_dir.path());
     // Decimal megabytes are not MiB-aligned; Feuer handles alignment internally.
-    config.disk_capacity = bytesize::ByteSize::mb(512);
-    let cache = open_storage_cache(&config, &crate::FeuerIoQueues::default()).unwrap();
-    assert_eq!(cache.config().directory(), config.directory().unwrap());
+    let config = config_for_test().with_disk_capacity(bytesize::ByteSize::mb(512));
+    let cache = open_storage_cache(
+        &config,
+        Some(temp_dir.path()),
+        &crate::FeuerIoQueues::default(),
+    )
+    .unwrap();
+    assert_eq!(cache.config().directory(), temp_dir.path());
     assert_eq!(cache.config().file_name(), "storage_cache");
     assert_eq!(
         cache.config().disk_capacity(),
-        config.disk_capacity.as_u64()
+        config.disk_capacity().as_u64()
     );
     assert_eq!(
         cache.config().memory_capacity(),
-        config.memory_capacity.as_u64()
+        config.memory_capacity().as_u64()
     );
 
     let lower = Arc::new(

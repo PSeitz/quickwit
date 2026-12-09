@@ -13,13 +13,14 @@
 // limitations under the License.
 
 use std::ops::{Bound, RangeBounds};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use feuer::{ObjectAccessHistories, ObjectKeyHash, RetentionScorer};
 use prost::Message;
 use quick_cache::sync::Cache;
-use quickwit_config::{CacheConfig, StorageCacheConfig};
+use quickwit_config::CacheConfig;
 use quickwit_proto::search::{
     CountHits, LeafResourceStats, LeafSearchResponse, SearchRequest, SplitIdAndFooterOffsets,
 };
@@ -262,26 +263,24 @@ pub struct PredicateCacheImpl {
 
 impl PredicateCacheImpl {
     pub fn new(config: &CacheConfig) -> Self {
-        let memory_capacity = config.memory_capacity().as_u64();
-        Self::open(
-            &StorageCacheConfig {
-                directory: None,
-                memory_capacity: bytesize::ByteSize::b(memory_capacity),
-                disk_capacity: bytesize::ByteSize::b(0),
-            },
-            &FeuerIoQueues::default(),
-        )
-        .expect("invalid Feuer memory cache configuration")
+        let memory_only = CacheConfig::default_with_memory_capacity(config.memory_capacity());
+        Self::open(&memory_only, None, &FeuerIoQueues::default())
+            .expect("invalid Feuer memory cache configuration")
     }
 
     /// Open a cache whose retention score accounts for each predicate's fill CPU time.
-    pub fn open(config: &StorageCacheConfig, queues: &FeuerIoQueues) -> anyhow::Result<Self> {
+    pub fn open(
+        config: &CacheConfig,
+        directory: Option<&Path>,
+        queues: &FeuerIoQueues,
+    ) -> anyhow::Result<Self> {
         let scorer = Arc::new(PredicateCacheScorer {
             cpu_times: Cache::new(100_000),
         });
-        let enabled = config.memory_capacity.as_u64() > 0 || config.disk_capacity.as_u64() > 0;
+        let enabled = config.is_enabled();
         let cache = FeuerCache::open(
             config,
+            directory,
             queues,
             "predicate_cache",
             "predicate",

@@ -19,9 +19,10 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::Mutex;
 
+use anyhow::Context;
 use bytes::Bytes;
 use mixtrics::metrics::BoxedRegistry;
-use quickwit_config::StorageCacheConfig;
+use quickwit_config::CacheConfig;
 use quickwit_metrics::{LazyGauge, gauge, lazy_gauge};
 
 use crate::OwnedBytes;
@@ -60,15 +61,16 @@ impl FeuerIoQueues {
     /// Configuration errors still propagate to the caller.
     pub(crate) fn open(
         &self,
-        config: &StorageCacheConfig,
+        config: &CacheConfig,
+        directory: Option<&Path>,
         file_name: &'static str,
         cache_name: &'static str,
         scorer: Arc<dyn feuer::RetentionScorer>,
         payload_version: u64,
         estimated_average_object_size: u64,
     ) -> anyhow::Result<feuer::Cache> {
-        let memory_capacity = config.memory_capacity.as_u64();
-        let disk_capacity = config.disk_capacity.as_u64();
+        let memory_capacity = config.memory_capacity().as_u64();
+        let disk_capacity = config.disk_capacity().as_u64();
         // Validate before opening I/O queues or applying the disk-error fallback.
         anyhow::ensure!(
             disk_capacity == 0 || (2 * 1024 * 1024..=i64::MAX as u64).contains(&disk_capacity),
@@ -78,7 +80,14 @@ impl FeuerIoQueues {
             let directory = if disk_capacity == 0 {
                 Path::new("")
             } else {
-                config.directory()?
+                let directory = directory.context(
+                    "storage_cache_directory must be set when disk_capacity is greater than zero",
+                )?;
+                anyhow::ensure!(
+                    !directory.as_os_str().is_empty(),
+                    "storage_cache_directory must not be empty"
+                );
+                directory
             };
             let registry: BoxedRegistry = Box::new(QuickwitMetricsRegistry { cache_name });
             let builder = feuer::Cache::builder()
@@ -123,7 +132,7 @@ impl FeuerIoQueues {
                 let cache = open(0)?;
                 tracing::warn!(
                     cache = cache_name,
-                    directory = ?config.directory,
+                    directory = ?directory,
                     error = ?error,
                     "disk cache initialization failed; using memory-only caching until restart"
                 );
@@ -158,13 +167,10 @@ impl FeuerCache {
         if capacity == 0 {
             return Ok(Self { cache: None });
         }
-        let config = StorageCacheConfig {
-            directory: None,
-            disk_capacity: bytesize::ByteSize::b(0),
-            memory_capacity: bytesize::ByteSize::b(capacity),
-        };
+        let config = CacheConfig::default_with_memory_capacity(bytesize::ByteSize::b(capacity));
         Self::open(
             &config,
+            None,
             &FeuerIoQueues::default(),
             cache_name,
             cache_name,
@@ -183,7 +189,8 @@ impl FeuerCache {
     /// `scorer` defaults to frequency-based retention in both memory and disk.
     /// Increment `payload_version` when changing the encoded result format.
     pub fn open(
-        config: &StorageCacheConfig,
+        config: &CacheConfig,
+        directory: Option<&Path>,
         queues: &FeuerIoQueues,
         file_name: &'static str,
         cache_name: &'static str,
@@ -191,12 +198,13 @@ impl FeuerCache {
         payload_version: u64,
         estimated_average_object_size: u64,
     ) -> anyhow::Result<Self> {
-        if config.memory_capacity.as_u64() == 0 && config.disk_capacity.as_u64() == 0 {
+        if !config.is_enabled() {
             return Ok(Self { cache: None });
         }
         Ok(Self {
             cache: Some(queues.open(
                 config,
+                directory,
                 file_name,
                 cache_name,
                 scorer.unwrap_or_else(|| Arc::new(feuer::FetchCostScorer::default())),
@@ -266,13 +274,10 @@ mod startup_tests {
         }
 
         let scorer = Arc::new(Scorer::default());
-        let config = StorageCacheConfig {
-            directory: None,
-            memory_capacity: ByteSize::b(5),
-            disk_capacity: ByteSize::b(0),
-        };
+        let config = CacheConfig::default_with_memory_capacity(ByteSize::b(5));
         let cache = FeuerCache::open(
             &config,
+            None,
             &FeuerIoQueues::default(),
             "predicate_cache",
             "predicate",
@@ -296,21 +301,26 @@ mod startup_tests {
         let directory = tempfile::tempdir().unwrap();
         let blocked = directory.path().join("file");
         std::fs::write(&blocked, b"keep this file").unwrap();
-        let config = StorageCacheConfig {
-            directory: Some(blocked.clone()),
-            disk_capacity: ByteSize::mib(8),
-            memory_capacity: ByteSize::mib(1),
-        };
+        let config = CacheConfig::default_with_memory_capacity(ByteSize::mib(1))
+            .with_disk_capacity(ByteSize::mib(8));
         let queues = FeuerIoQueues::default();
         let scorer = Arc::new(feuer::FetchCostScorer::default());
         for cache_name in ["storage", "partial_request", "predicate"] {
             let cache = queues
-                .open(&config, cache_name, cache_name, scorer.clone(), 1, 1024)
+                .open(
+                    &config,
+                    Some(&blocked),
+                    cache_name,
+                    cache_name,
+                    scorer.clone(),
+                    1,
+                    1024,
+                )
                 .unwrap();
             assert_eq!(cache.config().disk_capacity(), 0);
             assert_eq!(
                 cache.config().memory_capacity(),
-                config.memory_capacity.as_u64()
+                config.memory_capacity().as_u64()
             );
             cache.insert("key", Bytes::from_static(b"value"));
             assert_eq!(cache.get("key").await.unwrap().as_ref(), b"value");
@@ -329,15 +339,16 @@ mod startup_tests {
             assert_eq!(fallback.3, DebugValue::Gauge(1.0.into()));
         }
         assert_eq!(std::fs::read(blocked).unwrap(), b"keep this file");
-        assert_eq!(config.disk_capacity, ByteSize::mib(8));
+        assert_eq!(config.disk_capacity(), ByteSize::mib(8));
     }
 
     #[tokio::test]
     async fn test_invalid_configuration_still_fails() {
         let queues = FeuerIoQueues::default();
-        let open = |config: &StorageCacheConfig| {
+        let open = |config: &CacheConfig, directory: Option<&Path>| {
             queues.open(
                 config,
+                directory,
                 "cache",
                 "storage",
                 Arc::new(feuer::FetchCostScorer::default()),
@@ -345,12 +356,9 @@ mod startup_tests {
                 1024 * 1024,
             )
         };
-        let mut config = StorageCacheConfig {
-            directory: None,
-            disk_capacity: ByteSize::mib(8),
-            memory_capacity: ByteSize::mib(1),
-        };
-        let error = open(&config).unwrap_err();
+        let config = CacheConfig::default_with_memory_capacity(ByteSize::mib(1))
+            .with_disk_capacity(ByteSize::mib(8));
+        let error = open(&config, None).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -358,15 +366,15 @@ mod startup_tests {
         );
 
         let directory = tempfile::tempdir().unwrap();
-        config.directory = Some(directory.path().to_path_buf());
         for disk_capacity in [1, 2 * 1024 * 1024 - 1, u64::MAX] {
-            config.disk_capacity = ByteSize::b(disk_capacity);
-            let error = open(&config).unwrap_err();
+            let config = config
+                .clone()
+                .with_disk_capacity(ByteSize::b(disk_capacity));
+            let error = open(&config, Some(directory.path())).unwrap_err();
             assert!(error.to_string().contains("disk cache capacity must be"));
         }
-        config.disk_capacity = ByteSize::mib(8);
-        config.memory_capacity = ByteSize::b(0);
-        let error = open(&config).unwrap_err();
+        let config = CacheConfig::no_cache().with_disk_capacity(ByteSize::mib(8));
+        let error = open(&config, Some(directory.path())).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<feuer::CacheOpenError>(),
             Some(feuer::CacheOpenError::Config(_))
@@ -396,7 +404,6 @@ mod startup_tests {
 mod tests {
     use std::collections::HashMap;
     use std::convert::Infallible;
-    use std::path::PathBuf;
 
     use bytesize::ByteSize;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
@@ -407,11 +414,12 @@ mod tests {
     #[tokio::test]
     async fn test_memory_only_instance_does_not_initialize_io_queues() {
         let directory = tempfile::tempdir().unwrap();
-        let mut config = config(directory.path().join("unused"), 8);
-        config.disk_capacity = ByteSize::b(0);
+        let unused = directory.path().join("unused");
+        let config = config(8).with_disk_capacity(ByteSize::b(0));
         let queues = FeuerIoQueues::default();
         let cache = FeuerCache::open(
             &config,
+            Some(&unused),
             &queues,
             "partial_response_cache",
             "partial_request",
@@ -423,7 +431,7 @@ mod tests {
         cache.put("key", OwnedBytes::new(&b"value"[..]));
         assert_eq!(cache.get("key").await.unwrap().as_slice(), b"value");
         assert!(queues.queues.lock().unwrap().is_none());
-        assert!(!config.directory().unwrap().try_exists().unwrap());
+        assert!(!unused.try_exists().unwrap());
     }
 
     #[tokio::test]
@@ -433,13 +441,15 @@ mod tests {
         let _guard = ::metrics::set_default_local_recorder(&recorder);
         let directory = tempfile::tempdir().unwrap();
         let queues = FeuerIoQueues::default();
-        let storage_config = config(directory.path().to_path_buf(), 8);
-        let partial_config = config(directory.path().to_path_buf(), 16);
-        let predicate_config = config(directory.path().to_path_buf(), 32);
-        let storage = open_storage_cache(&storage_config, &queues.clone()).unwrap();
+        let storage_config = config(8);
+        let partial_config = config(16);
+        let predicate_config = config(32);
+        let storage =
+            open_storage_cache(&storage_config, Some(directory.path()), &queues.clone()).unwrap();
         assert!(queues.queues.lock().unwrap().is_some());
         let partial = FeuerCache::open(
             &partial_config,
+            Some(directory.path()),
             &queues,
             "partial_response_cache",
             "partial_request",
@@ -450,6 +460,7 @@ mod tests {
         .unwrap();
         let predicate = FeuerCache::open(
             &predicate_config,
+            Some(directory.path()),
             &queues,
             "predicate_cache",
             "predicate",
@@ -481,7 +492,7 @@ mod tests {
         ] {
             assert_eq!(
                 capacities[cache_name],
-                DebugValue::Gauge((config.memory_capacity.as_u64() as f64).into())
+                DebugValue::Gauge((config.memory_capacity().as_u64() as f64).into())
             );
         }
         for (cache, config, file_name) in [
@@ -489,10 +500,13 @@ mod tests {
             (&predicate, &predicate_config, "predicate_cache"),
         ] {
             let cache_config = cache.cache.as_ref().unwrap().config();
-            assert_eq!(cache_config.disk_capacity(), config.disk_capacity.as_u64());
+            assert_eq!(
+                cache_config.disk_capacity(),
+                config.disk_capacity().as_u64()
+            );
             assert_eq!(
                 cache_config.memory_capacity(),
-                config.memory_capacity.as_u64()
+                config.memory_capacity().as_u64()
             );
             assert_eq!(cache_config.file_name(), file_name);
             assert!(cache.get("missing").await.is_none());
@@ -516,11 +530,8 @@ mod tests {
         );
     }
 
-    fn config(path: PathBuf, disk_mib: u64) -> StorageCacheConfig {
-        StorageCacheConfig {
-            directory: Some(path),
-            disk_capacity: ByteSize::mib(disk_mib),
-            memory_capacity: ByteSize::mib(disk_mib / 8),
-        }
+    fn config(disk_mib: u64) -> CacheConfig {
+        CacheConfig::default_with_memory_capacity(ByteSize::mib(disk_mib / 8))
+            .with_disk_capacity(ByteSize::mib(disk_mib))
     }
 }

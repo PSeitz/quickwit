@@ -467,10 +467,10 @@ impl SearcherContext {
         let storage_cache_opt = searcher_config
             .resolved_storage_cache()
             .expect("invalid storage_cache config")
-            .filter(|config| config.disk_capacity.as_u64() == 0)
+            .filter(|config| config.disk_capacity().as_u64() == 0)
             .map(|config| {
                 // Standalone and Lambda searchers do not run storage-cache initialization.
-                open_storage_cache(&config, &quickwit_storage::FeuerIoQueues::default())
+                open_storage_cache(&config, None, &quickwit_storage::FeuerIoQueues::default())
                     .expect("failed to initialize memory-only storage_cache")
             });
         let leaf_search_cache = LeafSearchCache::new(&searcher_config.partial_request_cache);
@@ -505,21 +505,32 @@ impl SearcherContext {
         resolver: &StorageResolver,
     ) -> anyhow::Result<()> {
         let config = &self.searcher_config;
-        let directory = config.storage_cache_directory.as_deref();
+        let directory = config.storage_cache_directory.clone();
         let storage_cache_config = config.resolved_storage_cache()?;
-        let partial_request_cache_config = config.partial_request_cache.storage_cache(directory)?;
-        let predicate_cache_config = config.predicate_cache.storage_cache(directory)?;
+        config
+            .partial_request_cache
+            .validate(directory.as_deref())?;
+        config.predicate_cache.validate(directory.as_deref())?;
+        let partial_request_cache_config = (config.partial_request_cache.disk_capacity().as_u64()
+            > 0)
+        .then(|| config.partial_request_cache.clone());
+        let predicate_cache_config = (config.predicate_cache.disk_capacity().as_u64() > 0)
+            .then(|| config.predicate_cache.clone());
         // Keep synchronous disk initialization off the async executor.
         let (storage_cache, partial_request_cache, predicate_cache) =
             tokio::task::spawn_blocking(move || {
+                let directory = directory.as_deref();
                 let queues = quickwit_storage::FeuerIoQueues::default();
                 let storage_cache = match storage_cache_config {
-                    Some(config) => Some((open_storage_cache(&config, &queues)?, config)),
+                    Some(config) => {
+                        Some((open_storage_cache(&config, directory, &queues)?, config))
+                    }
                     None => None,
                 };
                 let partial_request_cache = match partial_request_cache_config {
                     Some(config) => Some(quickwit_storage::FeuerCache::open(
                         &config,
+                        directory,
                         &queues,
                         "partial_response_cache",
                         "partial_request",
@@ -530,7 +541,7 @@ impl SearcherContext {
                     None => None,
                 };
                 let predicate_cache = match predicate_cache_config {
-                    Some(config) => Some(PredicateCacheImpl::open(&config, &queues)?),
+                    Some(config) => Some(PredicateCacheImpl::open(&config, directory, &queues)?),
                     None => None,
                 };
                 anyhow::Ok((storage_cache, partial_request_cache, predicate_cache))

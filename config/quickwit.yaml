@@ -221,8 +221,8 @@ indexer:
 #   # on a filesystem supporting O_DIRECT and STATX_DIOALIGN. Kernel settings and container
 #   # seccomp policies must allow the io_uring syscalls.
 #   # For effective disk caching, use a local SSD on the searcher machine.
-#   # disk_capacity: 0 uses memory only on every supported platform. No directory is required.
-#   # Set both memory_capacity and disk_capacity to 0 to disable the cache.
+#   # disk_capacity defaults to 0 (memory-only on every supported platform, no directory required).
+#   # Set memory_capacity to 0 (with disk_capacity omitted or 0) to disable the cache.
 #   storage_cache_directory: /quickwit/qwdata/feuer-v1
 #   storage_cache:
 #     disk_capacity: 1500GiB

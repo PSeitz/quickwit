@@ -346,10 +346,10 @@ The following fields configure `storage_cache` and the optional disk tiers of th
 
 | Property | Description |
 | --- | --- |
-| `memory_capacity` | Memory capacity. Required for `storage_cache`; result caches use the defaults above. Must be positive when `disk_capacity` is positive. Set both capacities to `0` to disable the cache. |
-| `disk_capacity` | Disk budget, including metadata and alignment. Required for `storage_cache`; optional for result caches. Set to `0` for memory-only caching. Positive values must be at least `2MiB` and require `searcher.storage_cache_directory`. |
+| `memory_capacity` | Memory capacity (alias: `capacity`). Result caches use the defaults above. Must be positive when `disk_capacity` is positive. Set to `0` (with `disk_capacity` omitted or `0`) to disable the cache. |
+| `disk_capacity` | Disk budget, including metadata and alignment. Defaults to `0` (memory-only caching). Positive values must be at least `2MiB` and require `searcher.storage_cache_directory`. |
 
-Capacities accept integer byte counts or values such as `64MiB`. Result-cache mappings also accept `capacity` instead of `memory_capacity`.
+Capacities accept integer byte counts or values such as `64MiB`. Cache settings also accept a bare capacity value (for example `storage_cache: 1500M`).
 
 For disk requirements, see [searcher sizing](../deployment/cluster-sizing.md#searchers). For startup behavior, see [caching](../overview/concepts/querying.md#caching).
 

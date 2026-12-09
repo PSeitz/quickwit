@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use bytes::Bytes;
 use quickwit_common::uri::Uri;
-use quickwit_config::StorageCacheConfig;
+use quickwit_config::CacheConfig;
 use tracing::{error, info};
 
 use crate::{Storage, StorageResolver};
@@ -27,7 +27,7 @@ use crate::{Storage, StorageResolver};
 pub(super) async fn open_run(
     destination: &str,
     resolver: &StorageResolver,
-    config: &StorageCacheConfig,
+    config: &CacheConfig,
 ) -> anyhow::Result<(Arc<dyn Storage>, PathBuf)> {
     let storage = resolver.resolve(&destination.parse::<Uri>()?).await?;
     let run = PathBuf::from(ulid::Ulid::generate().to_string());
@@ -89,12 +89,9 @@ mod tests {
     use super::*;
     use crate::{MockStorage, StorageErrorKind};
 
-    fn config() -> StorageCacheConfig {
-        StorageCacheConfig {
-            directory: Some(PathBuf::from("unused")),
-            disk_capacity: ByteSize::b(0),
-            memory_capacity: ByteSize::mib(8),
-        }
+    fn config() -> CacheConfig {
+        CacheConfig::default_with_memory_capacity(ByteSize::mib(8))
+            .with_disk_capacity(ByteSize::b(0))
     }
 
     #[tokio::test]
@@ -179,7 +176,7 @@ mod tests {
                 Ok(())
             });
         // Memory-only avoids requiring io_uring for this callback integration test.
-        let cache = open_storage_cache(&config(), &crate::FeuerIoQueues::default()).unwrap();
+        let cache = open_storage_cache(&config(), None, &crate::FeuerIoQueues::default()).unwrap();
         let cache = attach(cache, Arc::new(storage), PathBuf::from("run"));
         let mut lower = MockStorage::new();
         lower

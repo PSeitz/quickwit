@@ -122,18 +122,17 @@ mod disk_tests {
     use std::num::NonZeroU32;
 
     use bytesize::ByteSize;
-    use quickwit_config::{SplitCacheLimits, StorageCacheConfig};
+    use quickwit_config::{CacheConfig, SplitCacheLimits};
     use quickwit_storage::{SearchSplitCache, open_storage_cache, wrap_storage_with_storage_cache};
 
     use super::*;
 
     async fn open_cache(dir: &Path) -> feuer::Cache {
+        let config = CacheConfig::default_with_memory_capacity(ByteSize::mib(8))
+            .with_disk_capacity(ByteSize::mib(512));
         open_storage_cache(
-            &StorageCacheConfig {
-                directory: Some(dir.to_path_buf()),
-                disk_capacity: ByteSize::mib(512),
-                memory_capacity: ByteSize::mib(8),
-            },
+            &config,
+            Some(dir),
             &quickwit_storage::FeuerIoQueues::default(),
         )
         .unwrap()

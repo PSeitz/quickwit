@@ -394,43 +394,6 @@ impl SplitCacheLimits {
     }
 }
 
-/// Feuer cache settings for memory and optional disk storage.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StorageCacheConfig {
-    /// Populated from `SearcherConfig::storage_cache_directory` during resolution.
-    /// This is runtime state, not a per-cache configuration setting.
-    #[serde(skip)]
-    pub directory: Option<PathBuf>,
-    /// Set to zero to disable the disk tier and cache only in memory.
-    #[serde(with = "crate::serde_utils::bytesize_serde")]
-    pub disk_capacity: ByteSize,
-    /// Memory capacity.
-    #[serde(with = "crate::serde_utils::bytesize_serde")]
-    pub memory_capacity: ByteSize,
-}
-
-impl StorageCacheConfig {
-    /// Return the directory after resolving the shared searcher setting.
-    pub fn directory(&self) -> anyhow::Result<&Path> {
-        let directory = self.directory.as_deref().context(
-            "storage_cache_directory must be set when disk_capacity is greater than zero",
-        )?;
-        ensure!(
-            !directory.as_os_str().is_empty(),
-            "storage_cache_directory must not be empty"
-        );
-        Ok(directory)
-    }
-
-    fn validate(&self) -> anyhow::Result<()> {
-        if self.disk_capacity.as_u64() > 0 || self.directory.is_some() {
-            self.directory()?;
-        }
-        Ok(())
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SearcherConfig {
@@ -476,7 +439,8 @@ pub struct SearcherConfig {
     /// Feuer cache for split footer and body ranges.
     /// Omitted or `null` combines the legacy memory budgets (1 GB + 500 MB by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub storage_cache: Option<StorageCacheConfig>,
+    #[serde(deserialize_with = "CacheConfig::deserialize_optional")]
+    pub storage_cache: Option<CacheConfig>,
     /// Shared directory for storage, partial-request, and predicate cache files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_cache_directory: Option<PathBuf>,
@@ -591,7 +555,7 @@ pub struct CacheConfig {
     )]
     memory_capacity: Option<ByteSize>,
     /// Accepted for compatibility. Searcher caches manage their own eviction policy.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     policy: Option<CachePolicy>,
     #[serde(
         default,
@@ -601,7 +565,7 @@ pub struct CacheConfig {
     disk_capacity: Option<ByteSize>,
 
     // Accepted for compatibility. Searcher caches ignore virtual-cache simulations.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub virtual_caches: Vec<CacheConfig>,
 }
 
@@ -624,27 +588,35 @@ impl CacheConfig {
         }
     }
 
-    /// Validate result-cache settings and resolve optional disk configuration.
-    /// Without disk settings, returns `None` so callers use the memory capacity directly.
-    pub fn storage_cache(
-        &self,
-        directory: Option<&Path>,
-    ) -> anyhow::Result<Option<StorageCacheConfig>> {
-        let Some(disk_capacity) = self.disk_capacity else {
-            return Ok(None);
-        };
-        let config = StorageCacheConfig {
-            directory: directory.map(Path::to_path_buf),
-            disk_capacity,
-            memory_capacity: self.memory_capacity(),
-        };
-        config.validate()?;
-        Ok((disk_capacity.as_u64() > 0 || config.memory_capacity.as_u64() > 0).then_some(config))
+    pub fn with_disk_capacity(mut self, disk_capacity: ByteSize) -> Self {
+        self.disk_capacity = Some(disk_capacity);
+        self
+    }
+
+    pub fn validate(&self, directory: Option<&Path>) -> anyhow::Result<()> {
+        if self.disk_capacity().as_u64() > 0 || directory.is_some() {
+            let directory = directory.context(
+                "storage_cache_directory must be set when disk_capacity is greater than zero",
+            )?;
+            ensure!(
+                !directory.as_os_str().is_empty(),
+                "storage_cache_directory must not be empty"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.memory_capacity().as_u64() > 0 || self.disk_capacity().as_u64() > 0
     }
 
     pub fn memory_capacity(&self) -> ByteSize {
         // this should always be there
         self.memory_capacity.unwrap_or_default()
+    }
+
+    pub fn disk_capacity(&self) -> ByteSize {
+        self.disk_capacity.unwrap_or_default()
     }
 
     pub fn memory_capacity_for_virtual_cache(
@@ -664,6 +636,13 @@ impl CacheConfig {
         let policy = self.policy.unwrap_or(real_policy);
         self.policy = Some(policy);
         policy
+    }
+
+    fn deserialize_optional<'de, D>(deserializer: D) -> Result<Option<CacheConfig>, D::Error>
+    where D: Deserializer<'de> {
+        use serde_with::{DeserializeAs, FromInto, PickFirst, Same};
+
+        Option::<PickFirst<(Same, FromInto<ByteSize>)>>::deserialize_as(deserializer)
     }
 
     fn deserialize_with_default<'de, D, const DEFAULT_MEMORY_CAPACITY: u64>(
@@ -835,15 +814,12 @@ impl SearcherConfig {
 
     /// Resolve `storage_cache`. Explicit settings take precedence over legacy memory budgets.
     /// Otherwise, the legacy budgets sum to a memory-only cache. A zero sum disables it.
-    pub fn resolved_storage_cache(&self) -> anyhow::Result<Option<StorageCacheConfig>> {
+    pub fn resolved_storage_cache(&self) -> anyhow::Result<Option<CacheConfig>> {
         if let Some(config) = &self.storage_cache {
-            let mut config = config.clone();
-            config.directory = self.storage_cache_directory.clone();
-            config.validate().context("invalid storage_cache")?;
-            return Ok(
-                (config.disk_capacity.as_u64() > 0 || config.memory_capacity.as_u64() > 0)
-                    .then_some(config),
-            );
+            config
+                .validate(self.storage_cache_directory.as_deref())
+                .context("invalid storage_cache")?;
+            return Ok(config.is_enabled().then(|| config.clone()));
         }
         let fast_field_capacity = self
             .legacy_fast_field_cache
@@ -862,11 +838,9 @@ impl SearcherConfig {
         if memory_capacity == 0 {
             return Ok(None);
         }
-        Ok(Some(StorageCacheConfig {
-            directory: None,
-            disk_capacity: ByteSize::b(0),
-            memory_capacity: ByteSize::b(memory_capacity),
-        }))
+        Ok(Some(CacheConfig::default_with_memory_capacity(
+            ByteSize::b(memory_capacity),
+        )))
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -880,10 +854,10 @@ impl SearcherConfig {
         self.resolved_storage_cache()?;
         let directory = self.storage_cache_directory.as_deref();
         self.partial_request_cache
-            .storage_cache(directory)
+            .validate(directory)
             .context("invalid partial_request_cache")?;
         self.predicate_cache
-            .storage_cache(directory)
+            .validate(directory)
             .context("invalid predicate_cache")?;
         if let Some(split_cache_limits) = self.split_cache {
             anyhow::ensure!(
@@ -1318,11 +1292,7 @@ mod tests {
         let defaults = SearcherConfig::default();
         assert_eq!(
             defaults.resolved_storage_cache().unwrap().unwrap(),
-            StorageCacheConfig {
-                directory: None,
-                disk_capacity: ByteSize::b(0),
-                memory_capacity: ByteSize::mb(1500),
-            }
+            CacheConfig::default_with_memory_capacity(ByteSize::mb(1500))
         );
         for yaml in [
             "{}",
@@ -1344,12 +1314,7 @@ mod tests {
             );
             assert_eq!(config.predicate_cache.memory_capacity(), ByteSize::mb(256));
             for cache in [&config.partial_request_cache, &config.predicate_cache] {
-                assert!(
-                    cache
-                        .storage_cache(config.storage_cache_directory.as_deref())
-                        .unwrap()
-                        .is_none()
-                );
+                assert_eq!(cache.disk_capacity(), ByteSize::b(0));
             }
         }
         for (yaml, memory_capacity) in [
@@ -1378,7 +1343,7 @@ mod tests {
                     .resolved_storage_cache()
                     .unwrap()
                     .unwrap()
-                    .memory_capacity,
+                    .memory_capacity(),
                 memory_capacity,
                 "{yaml}"
             );
@@ -1393,8 +1358,7 @@ mod tests {
             let config: SearcherConfig = serde_yaml::from_str(yaml).unwrap();
             config.validate().unwrap();
             for cache in [&config.partial_request_cache, &config.predicate_cache] {
-                assert_eq!(cache.memory_capacity(), ByteSize::b(0));
-                assert!(cache.storage_cache(None).unwrap().is_none());
+                assert!(!cache.is_enabled());
             }
             assert!(config.resolved_storage_cache().unwrap().is_none());
         }
@@ -1409,17 +1373,10 @@ mod tests {
         )
         .unwrap();
         config.validate().unwrap();
-        let directory = config.storage_cache_directory.as_deref();
-        for cache in [
-            config.resolved_storage_cache().unwrap(),
-            config
-                .partial_request_cache
-                .storage_cache(directory)
-                .unwrap(),
-            config.predicate_cache.storage_cache(directory).unwrap(),
-        ] {
-            assert_eq!(cache.unwrap().directory().unwrap(), Path::new("/tmp/feuer"));
-        }
+        assert_eq!(
+            config.storage_cache_directory.as_deref(),
+            Some(Path::new("/tmp/feuer"))
+        );
         // Resolution leaves the user-specified configuration unchanged.
         let serialized = serde_json::to_value(&config).unwrap();
         assert!(serialized["storage_cache"].get("path").is_none());
@@ -1483,9 +1440,7 @@ mod tests {
                 config.validate().unwrap();
                 let resolved = config.resolved_storage_cache().unwrap().unwrap();
                 let explicit = config.storage_cache.unwrap();
-                assert_eq!(resolved.memory_capacity, explicit.memory_capacity);
-                assert_eq!(resolved.disk_capacity, explicit.disk_capacity);
-                assert_eq!(resolved.directory().unwrap(), Path::new("/tmp/cache"));
+                assert_eq!(resolved, explicit);
             }
         }
     }
@@ -1500,14 +1455,12 @@ mod tests {
         .unwrap();
         config.validate().unwrap();
         for cache in [
-            config.resolved_storage_cache().unwrap(),
-            config.partial_request_cache.storage_cache(None).unwrap(),
-            config.predicate_cache.storage_cache(None).unwrap(),
+            config.resolved_storage_cache().unwrap().unwrap(),
+            config.partial_request_cache,
+            config.predicate_cache,
         ] {
-            let cache = cache.unwrap();
-            assert!(cache.directory.is_none());
-            assert_eq!(cache.disk_capacity, ByteSize::b(0));
-            assert_eq!(cache.memory_capacity, ByteSize::mb(32));
+            assert_eq!(cache.disk_capacity(), ByteSize::b(0));
+            assert_eq!(cache.memory_capacity(), ByteSize::mb(32));
         }
     }
 
@@ -1628,14 +1581,7 @@ mod tests {
                             (&config.predicate_cache, &baseline.predicate_cache),
                         ] {
                             assert_eq!(cache.memory_capacity(), expected.memory_capacity());
-                            assert_eq!(
-                                cache
-                                    .storage_cache(config.storage_cache_directory.as_deref())
-                                    .unwrap(),
-                                expected
-                                    .storage_cache(baseline.storage_cache_directory.as_deref())
-                                    .unwrap()
-                            );
+                            assert_eq!(cache.disk_capacity(), expected.disk_capacity());
                         }
                     }
                 }

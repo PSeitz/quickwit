@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use quickwit_common::uri::Uri;
-use quickwit_config::StorageCacheConfig;
+use quickwit_config::CacheConfig;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 
@@ -32,11 +32,8 @@ use crate::{
 
 async fn memory_cache() -> feuer::Cache {
     open_storage_cache(
-        &StorageCacheConfig {
-            directory: None,
-            disk_capacity: bytesize::ByteSize::b(0),
-            memory_capacity: bytesize::ByteSize::mib(8),
-        },
+        &CacheConfig::default_with_memory_capacity(bytesize::ByteSize::mib(8)),
+        None,
         &crate::FeuerIoQueues::default(),
     )
     .unwrap()
